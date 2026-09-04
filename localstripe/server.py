@@ -24,11 +24,10 @@ import socket
 
 from aiohttp import web
 
-from .resources import Charge, Coupon, Customer, \
-                       Event, Invoice, InvoiceItem, PaymentIntent, \
-                       PaymentMethod, Plan, Product, Refund, SetupIntent, \
-                       Source, Subscription, SubscriptionItem, TaxRate, \
-                       Token, extra_apis, store
+from .resources import BalanceTransaction, Charge, Coupon, Customer, Event, \
+    Invoice, InvoiceItem, PaymentIntent, PaymentMethod, Payout, Plan, \
+    Product, Refund, SetupIntent, Source, Subscription, SubscriptionItem, \
+    VerificationSession, TaxRate, Token, extra_apis, store
 from .errors import UserError
 from .webhooks import register_webhook
 
@@ -160,6 +159,9 @@ async def auth_middleware(request, handler):
     elif request.path.startswith('/_config/'):
         is_auth = True
 
+    elif request.path.startswith('/healthcheck'):
+        is_auth = True
+
     else:
         # There are exceptions (for example POST /v1/tokens, POST /v1/sources)
         # where authentication can be done using the public key (passed as
@@ -192,7 +194,17 @@ async def auth_middleware(request, handler):
     return await handler(request)
 
 
-app = web.Application(middlewares=[error_middleware, auth_middleware])
+@web.middleware
+async def save_store_middleware(request, handler):
+    try:
+        return await handler(request)
+    finally:
+        if request.method in ('PUT', 'POST', 'DELETE'):
+            store.dump_to_disk()
+
+
+app = web.Application(middlewares=[error_middleware, auth_middleware,
+                                   save_store_middleware])
 app.on_response_prepare.append(add_cors_headers)
 
 
@@ -251,7 +263,10 @@ def api_extra(func, url):
             data['id'] = request.match_info['id']
         if 'source_id' in request.match_info:
             data['source_id'] = request.match_info['source_id']
-        return json_response(func(**data)._export())
+        if 'subscription_id' in request.match_info:
+            data['subscription_id'] = request.match_info['subscription_id']
+        expand = data.pop('expand', None)
+        return json_response(func(**data)._export(expand=expand))
     return f
 
 
@@ -261,15 +276,16 @@ for method, url, func in extra_apis:
     app.router.add_route(method, url, api_extra(func, url))
 
 
-for cls in (Charge, Coupon, Customer, Event, Invoice, InvoiceItem,
-            PaymentIntent, PaymentMethod, Plan, Product, Refund, SetupIntent,
-            Source, Subscription, SubscriptionItem, TaxRate, Token):
+for cls in (BalanceTransaction, Charge, Coupon, Customer, Event, Invoice,
+            InvoiceItem, PaymentIntent, PaymentMethod, Payout, Plan, Product,
+            Refund, SetupIntent, Source, Subscription, SubscriptionItem, VerificationSession,
+            TaxRate, Token):
     for method, url, func in (
-            ('POST', '/v1/' + cls.object + 's', api_create),
-            ('GET', '/v1/' + cls.object + 's/{id}', api_retrieve),
-            ('POST', '/v1/' + cls.object + 's/{id}', api_update),
-            ('DELETE', '/v1/' + cls.object + 's/{id}', api_delete),
-            ('GET', '/v1/' + cls.object + 's', api_list_all)):
+            ('POST', '/v1/' + cls.object.replace('.', '/') + 's', api_create),
+            ('GET', '/v1/' + cls.object.replace('.', '/') + 's/{id}', api_retrieve),
+            ('POST', '/v1/' + cls.object.replace('.', '/') + 's/{id}', api_update),
+            ('DELETE', '/v1/' + cls.object.replace('.', '/') + 's/{id}', api_delete),
+            ('GET', '/v1/' + cls.object.replace('.', '/') + 's', api_list_all)):
         app.router.add_route(method, url, func(cls, url))
 
 
@@ -301,9 +317,12 @@ async def flush_store(request):
     store.clear()
     return web.Response()
 
+async def healthcheck(request):
+    return web.Response(body='api.stripe.com at your service! What can I do for you today? (Up)')
 
 app.router.add_post('/_config/webhooks/{id}', config_webhook)
 app.router.add_delete('/_config/data', flush_store)
+app.router.add_get('/healthcheck', healthcheck)
 
 
 def start():

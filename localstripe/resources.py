@@ -13,21 +13,20 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
-
 import asyncio
-from datetime import datetime, timedelta
 import hashlib
 import pickle
 import random
 import re
 import string
 import time
+from _pickle import UnpicklingError
+from datetime import datetime, timedelta, date
 
 from dateutil.relativedelta import relativedelta
 
 from .errors import UserError
 from .webhooks import schedule_webhook
-
 
 # Save built-in keyword `type`, because some classes override it by using
 # `type` as a method argument:
@@ -45,6 +44,8 @@ class Store(dict):
                 self.clear()
                 self.update(old)
         except FileNotFoundError:
+            pass
+        except UnpicklingError:
             pass
 
     def dump_to_disk(self):
@@ -139,7 +140,7 @@ class StripeObject(object):
 
     @classmethod
     def _api_retrieve(cls, id):
-        obj = store.get(cls.object + ':' + id, None)
+        obj = store.get(cls.object + ':' + id)
 
         if obj is None:
             raise UserError(404, 'Not Found')
@@ -158,14 +159,14 @@ class StripeObject(object):
         if key not in store.keys():
             raise UserError(404, 'Not Found')
         del store[key]
-        return {"deleted": True, "id": id}
+        return {'deleted': True, 'id': id}
 
     @classmethod
-    def _api_list_all(cls, url, limit=None, **kwargs):
+    def _api_list_all(cls, url, limit=None, starting_after=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
-        li = List(url, limit=limit)
+        li = List(url, limit=limit, starting_after=starting_after)
         li._list = [value for key, value in store.items()
                     if key.startswith(cls.object + ':')]
         return li
@@ -195,6 +196,10 @@ class StripeObject(object):
         except AssertionError:
             raise UserError(400, 'Bad request')
 
+        if any(len(path.split('.')) > 4 for path in expand):
+            raise UserError(
+                400, 'You cannot expand more than 4 levels of a property')
+
         obj = {}
 
         # Take basic properties
@@ -203,7 +208,7 @@ class StripeObject(object):
                 if isinstance(value, StripeObject):
                     obj[key] = value._export()
                 elif (isinstance(value, list) and len(value) and
-                        isinstance(value[0], StripeObject)):
+                      isinstance(value[0], StripeObject)):
                     obj[key] = [item._export() for item in value]
                 elif isinstance(value, dict):
                     obj[key] = value.copy()
@@ -231,6 +236,7 @@ class StripeObject(object):
                     obj[k] = cls._api_retrieve(id)._export()
                 if path is not None:
                     do_expand(path, obj[k])
+
         try:
             for path in expand:
                 do_expand(path, obj)
@@ -238,6 +244,129 @@ class StripeObject(object):
             raise UserError(400, 'Bad expand %s' % e)
 
         return obj
+
+
+class Balance(object):
+    object = 'balance'
+
+    def __init__(self):
+        self.livemode = False
+        self.available = {
+            'amount': 2000,
+            'currency': 'eur',
+            'source_types': {
+                'card': 2000
+            }
+        }
+        self.pending = {
+            'amount': 0,
+            'currency': 'eur',
+            'source_types': {
+                'card': 0
+            }
+        }
+
+        store[self.object] = self
+
+        schedule_webhook(Event('balance.available', self))
+
+    @classmethod
+    def _api_retrieve(self):
+        obj = store.get(self.object)
+        if obj is None:
+            return self()
+        return obj
+
+    def _export(self, expand=None):
+        obj = {}
+
+        for key, value in vars(self).items():
+            if not key.startswith('_'):
+                if isinstance(value, dict):
+                    obj[key] = value.copy()
+                else:
+                    obj[key] = value
+
+        return obj
+
+
+extra_apis.append(('GET', '/v1/balance', Balance._api_retrieve))
+
+
+class BalanceTransaction(StripeObject):
+    object = 'balance_transaction'
+    _id_prefix = 'txn_'
+
+    def __init__(self, amount=None, currency=None, description=None,
+                 exchange_rate=None, reporting_category=None, source=None,
+                 type=None, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        amount = try_convert_to_int(amount)
+        exchange_rate = try_convert_to_float(exchange_rate)
+        try:
+            assert _type(amount) is int
+            assert _type(currency) is str and currency
+            assert description is None or _type(description) is str
+            assert exchange_rate is None or _type(exchange_rate) is float
+            assert reporting_category in ('charge', 'refund')
+            assert _type(source) is str
+            assert type in ('charge', 'refund')
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        if source.startswith('ch_'):
+            Charge._api_retrieve(source)  # to return 404 if not existent
+        elif source.startswith('re_'):
+            Refund._api_retrieve(source)  # to return 404 if not existent
+        else:
+            raise UserError(400, 'Bad request')
+
+        # All exceptions must be raised before this point
+        super().__init__()
+
+        self.amount = amount
+        self.available_on = self.created
+        self.currency = currency
+        self.description = description
+        self.exchange_rate = exchange_rate
+        self.fee = 0
+        self.fee_details = []
+        self.reporting_category = reporting_category
+        self.source = source
+        self.status = 'available'
+        self.type = type
+
+    @property
+    def net(self):
+        return self.amount - self.fee
+
+    @classmethod
+    def _api_create(cls, **data):
+        raise UserError(405, 'Method Not Allowed')
+
+    @classmethod
+    def _api_update(cls, id, **data):
+        raise UserError(405, 'Method Not Allowed')
+
+    @classmethod
+    def _api_delete(cls, id):
+        raise UserError(405, 'Method Not Allowed')
+
+    @classmethod
+    def _api_list_all(cls, url, limit=None, starting_after=None, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        li = super()._api_list_all(url, limit, starting_after)
+        li._list.sort(key=lambda b: b.created, reverse=True)
+        return li
+
+
+extra_apis.extend((
+    ('GET', '/v1/balance/history/{id}', BalanceTransaction._api_retrieve),
+    ('GET', '/v1/balance/history', BalanceTransaction._api_list_all)))
 
 
 class Card(StripeObject):
@@ -250,18 +379,20 @@ class Card(StripeObject):
 
         try:
             assert type(source) is dict
-            assert source.get('object', None) == 'card'
-            number = source.get('number', None)
-            exp_month = try_convert_to_int(source.get('exp_month', None))
-            exp_year = try_convert_to_int(source.get('exp_year', None))
-            cvc = source.get('cvc', None)
-            address_city = source.get('address_city', None)
-            address_country = source.get('address_country', None)
-            address_line1 = source.get('address_line1', None)
-            address_line2 = source.get('address_line2', None)
-            address_state = source.get('address_state', None)
-            address_zip = source.get('address_zip', None)
-            name = source.get('name', None)
+            assert source.get('object') == 'card'
+            number = source.get('number')
+            exp_month = try_convert_to_int(source.get('exp_month'))
+            exp_year = try_convert_to_int(source.get('exp_year'))
+            cvc = source.get('cvc')
+            address_city = source.get('address_city')
+            address_country = source.get('address_country')
+            address_line1 = source.get('address_line1')
+            address_line2 = source.get('address_line2')
+            address_state = source.get('address_state')
+            address_zip = source.get('address_zip')
+            name = source.get('name')
+            tokenization_method = source.get('tokenization_method')
+            attach_error = source.get('attach_error', None)
             assert type(number) is str and len(number) == 16
             assert type(exp_month) is int
             assert exp_month >= 1 and exp_month <= 12
@@ -297,7 +428,8 @@ class Card(StripeObject):
         self.fingerprint = fingerprint(self._card_number)
         self.funding = 'credit'
         self.name = name
-        self.tokenization_method = None
+        self.tokenization_method = tokenization_method
+        self.attach_error = attach_error
 
         self.customer = None
 
@@ -321,6 +453,7 @@ class Charge(StripeObject):
 
     def __init__(self, amount=None, currency=None, description=None,
                  metadata=None, customer=None, source=None, capture=True,
+                 statement_descriptor_suffix=None, statement_descriptor=None,
                  **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
@@ -339,6 +472,10 @@ class Charge(StripeObject):
                 assert (source.startswith('pm_') or source.startswith('src_')
                         or source.startswith('card_'))
             assert type(capture) is bool
+            if statement_descriptor is not None:
+                assert type(statement_descriptor) is str
+                assert len(statement_descriptor) <= 22
+                assert re.search('[a-zA-Z]', statement_descriptor)
         except AssertionError:
             raise UserError(400, 'Bad request')
 
@@ -347,18 +484,16 @@ class Charge(StripeObject):
             source = customer_obj._get_default_payment_method_or_source()
             if source is None:
                 raise UserError(404, 'This customer has no payment method')
-        elif source.startswith('pm_'):
+        else:
             source = PaymentMethod._api_retrieve(source)
-        elif source.startswith('src_'):
-            source = Source._api_retrieve(source)
-        elif source.startswith('card_'):
-            source = Card._api_retrieve(source)
 
         if customer is None:
             customer = source.customer
 
         # All exceptions must be raised before this point.
         super().__init__()
+
+        self._authorized = not source._charging_is_declined()
 
         self.amount = amount
         self.currency = currency
@@ -369,17 +504,21 @@ class Charge(StripeObject):
         self.status = 'pending'
         self.receipt_email = None
         self.receipt_number = None
-        self.refunds = List('/v1/charges/' + self.id + '/refunds')
         self.payment_method = source.id
         self.failure_code = None
         self.failure_message = None
         self.captured = capture
+        self.balance_transaction = None
+        self.statement_descriptor_suffix = statement_descriptor_suffix
+        self.statement_descriptor = statement_descriptor
 
     def _trigger_payment(self, on_success=None, on_failure_now=None,
                          on_failure_later=None):
-        if self.payment_method.startswith('src_'):
-            source = Source._api_retrieve(self.payment_method)
-            if source._charging_is_declined():
+        pm = PaymentMethod._api_retrieve(self.payment_method)
+        async_payment = pm.type == 'sepa_debit'
+
+        if async_payment:
+            if not self._authorized:
                 async def callback():
                     await asyncio.sleep(0.5)
                     self.status = 'failed'
@@ -388,29 +527,58 @@ class Charge(StripeObject):
             else:
                 async def callback():
                     await asyncio.sleep(0.5)
+                    txn = BalanceTransaction(amount=self.amount,
+                                             currency=self.currency,
+                                             description=self.description,
+                                             exchange_rate=1.0,
+                                             reporting_category='charge',
+                                             source=self.id, type='charge')
+                    self.balance_transaction = txn.id
                     self.status = 'succeeded'
                     if on_success:
                         on_success()
             asyncio.ensure_future(callback())
 
-        elif (self.payment_method.startswith('pm_') or
-              self.payment_method.startswith('card_')):
-            pm = (Card._api_retrieve(self.payment_method)
-                  if self.payment_method.startswith('card_')
-                  else PaymentMethod._api_retrieve(self.payment_method))
-            if pm._charging_is_declined():
+        else:
+            if not self._authorized:
                 self.status = 'failed'
                 self.failure_code = 'card_declined'
                 self.failure_message = 'Your card was declined.'
                 if on_failure_now:
                     on_failure_now()
             else:
+                txn = BalanceTransaction(amount=self.amount,
+                                         currency=self.currency,
+                                         description=self.description,
+                                         exchange_rate=1.0,
+                                         reporting_category='charge',
+                                         source=self.id, type='charge')
+                self.balance_transaction = txn.id
                 self.status = 'succeeded'
                 if on_success:
                     on_success()
 
     @classmethod
-    def _api_capture(cls, id, amount=None, **kwargs):
+    def _api_create(cls, **data):
+        obj = super()._api_create(**data)
+
+        # for successful pre-auth, return unpaid charge
+        if not obj.captured and obj._authorized:
+            return obj
+
+        def on_failure():
+            raise UserError(402, 'Your card was declined.',
+                            {'code': 'card_declined', 'charge': obj.id})
+
+        obj._trigger_payment(
+            on_failure_now=on_failure,
+            on_failure_later=on_failure
+        )
+
+        return obj
+
+    @classmethod
+    def _api_capture(cls, id, amount=None, statement_descriptor_suffix=None, statement_descriptor=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
@@ -433,9 +601,13 @@ class Charge(StripeObject):
 
         def on_success():
             obj.captured = True
+            if (statement_descriptor is not None):
+                obj.statement_descriptor = statement_descriptor
+            if (statement_descriptor_suffix is not None):
+                obj.statement_descriptor_suffix = statement_descriptor_suffix
             if amount < obj.amount:
                 refunded = obj.amount - amount
-                obj.refunds._list.append(Refund(obj.id, refunded))
+                Refund(obj.id, refunded)
 
         obj._trigger_payment(on_success)
         return obj
@@ -445,15 +617,55 @@ class Charge(StripeObject):
         return self.status == 'succeeded'
 
     @property
+    def refunds(self):
+        return Refund._api_list_all('/v1/charges/' + self.id + '/refunds',
+                                    charge=self.id)
+
+    @property
     def amount_refunded(self):
-        refunded = 0
-        for refund in self.refunds._list:
-            refunded += refund.amount
-        return refunded
+        return sum(refund.amount for refund in self.refunds._list)
 
     @property
     def refunded(self):
         return self.amount <= self.amount_refunded
+
+    @property
+    def amount_captured(self):
+        return self.amount - self.amount_refunded
+
+    @classmethod
+    def _api_list_all(cls, url, customer=None, created=None, limit=10,
+                      starting_after=None):
+        try:
+            if customer is not None:
+                assert type(customer) is str and customer.startswith('cus_')
+            if created is not None:
+                assert type(created) in (dict, str)
+                if type(created) is dict:
+                    assert len(created.keys()) == 1 and \
+                           list(created.keys())[0] in ('gt', 'gte', 'lt', 'lte')
+                    date = try_convert_to_int(list(created.values())[0])
+                elif type(created) is str:
+                    date = try_convert_to_int(created)
+                assert type(date) is int and date > 1500000000
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        if customer:
+            Customer._api_retrieve(customer)  # to return 404 if not existant
+
+        if created:
+            if type(created) is str or not created.get('gt'):
+                raise UserError(500, 'Not implemented')
+
+        li = super(Charge, cls)._api_list_all(url, limit=limit,
+                                              starting_after=starting_after)
+        if customer:
+            li._list = [c for c in li._list if c.customer == customer]
+        if created and created.get('gt'):
+            li._list = [c for c in li._list
+                        if c.created > try_convert_to_int(created['gt'])]
+        return li
 
 
 extra_apis.append((
@@ -470,7 +682,7 @@ class Coupon(StripeObject):
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
         amount_off = try_convert_to_int(amount_off)
-        percent_off = try_convert_to_int(percent_off)
+        percent_off = try_convert_to_float(percent_off)
         duration_in_months = try_convert_to_int(duration_in_months)
         try:
             assert type(id) is str and id
@@ -478,7 +690,7 @@ class Coupon(StripeObject):
             if amount_off is not None:
                 assert type(amount_off) is int and amount_off >= 0
             if percent_off is not None:
-                assert type(percent_off) is int
+                assert type(percent_off) is float
                 assert percent_off >= 0 and percent_off <= 100
             assert duration in ('forever', 'once', 'repeating')
             if amount_off is not None:
@@ -508,17 +720,29 @@ class Customer(StripeObject):
     object = 'customer'
     _id_prefix = 'cus_'
 
-    def __init__(self, description=None, email=None, invoice_settings=None,
-                 business_vat_id=None, preferred_locales=None,
-                 tax_id_data=None, metadata=None, **kwargs):
+    def __init__(self, name=None, description=None, email=None,
+                 phone=None, address=None,
+                 invoice_settings=None, business_vat_id=None,
+                 preferred_locales=None, tax_id_data=None,
+                 metadata=None, payment_method=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
         try:
+            if name is not None:
+                assert type(name) is str
             if description is not None:
                 assert type(description) is str
             if email is not None:
                 assert type(email) is str
+            if phone is not None:
+                assert type(phone) is str
+            if address is not None:
+                assert type(address) is dict
+                assert set(address.keys()).issubset({
+                    'city', 'country', 'line1', 'line2', 'postal_code',
+                    'state'})
+                assert all(type(f) is str for f in address.values())
             if invoice_settings is None:
                 invoice_settings = {}
             assert type(invoice_settings) is dict
@@ -532,7 +756,7 @@ class Customer(StripeObject):
                 assert type(business_vat_id) is str
             if preferred_locales is not None:
                 assert type(preferred_locales) is list
-                assert all(type(l) is str for l in preferred_locales)
+                assert all(type(lo) is str for lo in preferred_locales)
             if tax_id_data is None:
                 tax_id_data = []
             assert type(tax_id_data) is list
@@ -541,14 +765,23 @@ class Customer(StripeObject):
                 assert set(data.keys()) == {'type', 'value'}
                 assert data['type'] in ('eu_vat', 'nz_gst', 'au_abn')
                 assert type(data['value']) is str and len(data['value']) > 10
+            if payment_method is not None:
+                assert type(payment_method) is str
         except AssertionError:
             raise UserError(400, 'Bad request')
+
+        if payment_method is not None:
+            # return 404 if not existant
+            PaymentMethod._api_retrieve(payment_method)
 
         # All exceptions must be raised before this point.
         super().__init__()
 
-        self.description = description or ''
-        self.email = email or ''
+        self.name = name
+        self.description = description
+        self.email = email
+        self.phone = phone
+        self.address = address
         self.invoice_settings = invoice_settings
         self.business_vat_id = business_vat_id
         self.preferred_locales = preferred_locales
@@ -558,6 +791,9 @@ class Customer(StripeObject):
         self.discount = None
         self.shipping = None
         self.default_source = None
+
+        if payment_method is not None:
+            PaymentMethod._api_attach(payment_method, customer=self.id)
 
         self.sources = List('/v1/customers/' + self.id + '/sources')
         self.tax_ids = List('/v1/customers/' + self.id + '/tax_ids')
@@ -616,7 +852,7 @@ class Customer(StripeObject):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
-        # return 404 if does not exist
+        # return 404 if not existant
         Customer._api_retrieve(id)
 
         if type(source_id) is str and source_id.startswith('src_'):
@@ -658,8 +894,12 @@ class Customer(StripeObject):
             source_obj = Card(source=source)
 
         if source_obj._attaching_is_declined():
-            raise UserError(402, 'Your card was declined.',
-                            {'code': 'card_declined'})
+            error_message = 'Your card was declined'
+            error_contents = {'code': 'card_declined'}
+            if source_obj.attach_error is not None:
+                error_message = None
+                error_contents = source_obj.attach_error
+            raise UserError(402, error_message, error_contents)
 
         if isinstance(source_obj, Card):
             source_obj.customer = id
@@ -715,8 +955,81 @@ class Customer(StripeObject):
         obj = cls._api_retrieve(id)
         return obj.tax_ids
 
+    @classmethod
+    def _api_list_subscriptions(cls, id, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        return cls._api_retrieve(id).subscriptions
+
+    @classmethod
+    def _api_list_sources(cls, id, object=None, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        try:
+            if object is not None:
+                assert type(object) is str
+                assert object in ['card', 'bank_account']
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        li = cls._api_retrieve(id).sources
+
+        if object is not None:
+            li._list = [i for i in li._list if i.object == object]
+
+        return li
+
+    @classmethod
+    def _api_list_all(cls, url, email=None, limit=None, starting_after=None,
+                      **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        try:
+            if email is not None:
+                assert type(email) is str
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        li = super(Customer, cls)._api_list_all(url, limit=limit,
+                                                starting_after=starting_after)
+        if email is not None:
+            li._list = [i for i in li._list if i.email == email]
+
+        return li
+
+    @classmethod
+    def _api_add_subscription(cls, id, **data):
+        return Subscription._api_create(customer=id, **data)
+
+    @classmethod
+    def _api_retrieve_subscription(cls, id, subscription_id, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        obj = Subscription._api_retrieve(subscription_id)
+
+        if obj.customer != id:
+            raise UserError(404, 'Customer ' + id + ' does not have a '
+                                                    'subscription with ID ' + subscription_id)
+
+        return obj
+
+    @classmethod
+    def _api_update_subscription(cls, id, subscription_id, **data):
+        obj = Subscription._api_retrieve(subscription_id)
+
+        if obj.customer != id:
+            raise UserError(404, 'Customer ' + id + ' does not have a '
+                                                    'subscription with ID ' + subscription_id)
+
+        return Subscription._api_update(subscription_id, **data)
+
 
 extra_apis.extend((
+    ('GET', '/v1/customers/{id}/sources', Customer._api_list_sources),
     ('POST', '/v1/customers/{id}/sources', Customer._api_add_source),
     # Retrieve single source by id:
     ('GET', '/v1/customers/{id}/sources/{source_id}',
@@ -727,6 +1040,14 @@ extra_apis.extend((
     # Delete single source by id:
     ('DELETE', '/v1/customers/{id}/sources/{source_id}',
      Customer._api_remove_source),
+    ('GET', '/v1/customers/{id}/subscriptions',
+     Customer._api_list_subscriptions),
+    ('POST', '/v1/customers/{id}/subscriptions',
+     Customer._api_add_subscription),
+    ('GET', '/v1/customers/{id}/subscriptions/{subscription_id}',
+     Customer._api_retrieve_subscription),
+    ('POST', '/v1/customers/{id}/subscriptions/{subscription_id}',
+     Customer._api_update_subscription),
     # This is the old API route:
     ('POST', '/v1/customers/{id}/cards', Customer._api_add_source),
     ('POST', '/v1/customers/{id}/tax_ids', Customer._api_add_tax_id),
@@ -764,8 +1085,9 @@ class Invoice(StripeObject):
 
     def __init__(self, customer=None, subscription=None, metadata=None,
                  items=[], date=None, description=None,
-                 simulation=False,
+                 simulation=False, upcoming=False,
                  tax_percent=None,  # deprecated
+                 default_tax_rates=None,
                  **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
@@ -784,8 +1106,14 @@ class Invoice(StripeObject):
             if description is not None:
                 assert type(description) is str
             if tax_percent is not None:
+                assert default_tax_rates is None
                 assert type(tax_percent) is float
                 assert tax_percent >= 0 and tax_percent <= 100
+            if default_tax_rates is not None:
+                assert tax_percent is None
+                assert type(default_tax_rates) is list
+                assert all(type(txr) is str and txr.startswith('txr_')
+                           for txr in default_tax_rates)
         except AssertionError:
             raise UserError(400, 'Bad request')
 
@@ -794,18 +1122,25 @@ class Invoice(StripeObject):
         if subscription is not None:
             subscription_obj = Subscription._api_retrieve(subscription)
 
+        if default_tax_rates is not None:
+            default_tax_rates = [TaxRate._api_retrieve(tr)
+                                 for tr in default_tax_rates]
+
         # All exceptions must be raised before this point.
         super().__init__()
 
         self.customer = customer
         self.subscription = subscription
         self.tax_percent = tax_percent
+        self.default_tax_rates = default_tax_rates
         self.date = date
         self.metadata = metadata or {}
         self.payment_intent = None
         self.application_fee = None
         self.attempt_count = 1
         self.attempted = True
+        self.billing_reason = None
+        self.collection_method = 'charge_automatically'
         self.description = description
         self.discount = None
         self.ending_balance = 0
@@ -828,15 +1163,15 @@ class Invoice(StripeObject):
         self.lines = List('/v1/invoices/' + self.id + '/lines')
         for item in items:
             item.invoice = self.id
-            self.lines._list.append(item)
+            self.lines._list.append(InvoiceLineItem(item))
 
         pending_items = [ii for ii in InvoiceItem._api_list_all(
             None, customer=self.customer, limit=99)._list
-            if ii.invoice is None]
+                         if ii.invoice is None]
         for ii in pending_items:
             if not simulation:
                 ii.invoice = self.id
-            self.lines._list.append(ii)
+            self.lines._list.append(InvoiceLineItem(ii))
 
         if len(self.lines._list):
             self.currency = self.lines._list[0].currency
@@ -846,12 +1181,15 @@ class Invoice(StripeObject):
         self._draft = True
         self._voided = False
 
-        if not simulation:
+        if not simulation and not upcoming:
+            if subscription is not None:
+                subscription_obj.latest_invoice = self.id
+
             schedule_webhook(Event('invoice.created', self))
 
     @property
     def subtotal(self):
-        return sum([ii.amount for ii in self.lines._list])
+        return sum([il.amount for il in self.lines._list])
 
     @property
     def tax(self):
@@ -863,8 +1201,14 @@ class Invoice(StripeObject):
     @property
     def total_tax_amounts(self):
         concat = []
-        for ii in self.lines._list:
-            concat.extend(ii.tax_amounts or [])
+        for il in self.lines._list:
+            tax_amounts = []
+            if il.tax_rates:
+                tax_amounts = il.tax_amounts
+            elif self.default_tax_rates:
+                tax_amounts = [tr._tax_amount(il.amount)
+                               for tr in self.default_tax_rates]
+            concat.extend(tax_amounts)
         # TODO: reduce `concat` by unique `tax_rate` ID
         return concat
 
@@ -875,6 +1219,10 @@ class Invoice(StripeObject):
     @property
     def amount_due(self):
         return self.total
+
+    @property
+    def amount_paid(self):
+        return self.amount_due if self.status == 'paid' else 0
 
     @property
     def next_payment_attempt(self):
@@ -951,7 +1299,8 @@ class Invoice(StripeObject):
                           subscription_items=None,
                           subscription_prorate=None,
                           subscription_proration_date=None,
-                          subscription_tax_percent=None,
+                          subscription_tax_percent=None,  # deprecated
+                          subscription_default_tax_rates=None,
                           subscription_trial_end=None):
         subscription_proration_date = \
             try_convert_to_int(subscription_proration_date)
@@ -964,11 +1313,17 @@ class Invoice(StripeObject):
             if subscription_items is not None:
                 assert type(subscription_items) is list
                 for si in subscription_items:
-                    assert type(si.get('plan', None)) is str
-                    si['tax_rates'] = si.get('tax_rates', None)
-                    if si['tax_rates'] is not None:
-                        assert type(si['tax_rates']) is list
-                        assert all(type(tr) is str for tr in si['tax_rates'])
+                    assert type(si.get('plan')) is str
+                    si['tax_rates'] = si.get('tax_rates', [])
+                    assert type(si['tax_rates']) is list
+                    assert all(type(tr) is str for tr in si['tax_rates'])
+                if subscription_default_tax_rates is not None:
+                    assert subscription_tax_percent is None
+                    assert type(subscription_default_tax_rates) is list
+                    assert all(type(txr) is str and txr.startswith('txr_')
+                               for txr in subscription_default_tax_rates)
+                    assert all(type(tr) is str
+                               for tr in subscription_default_tax_rates)
             if subscription_proration_date is not None:
                 assert type(subscription_proration_date) is int
                 assert subscription_proration_date > 1500000000
@@ -977,27 +1332,29 @@ class Invoice(StripeObject):
 
         # return 404 if not existant
         customer_obj = Customer._api_retrieve(customer)
-        if default_tax_rates is not None:
-            default_tax_rates = [TaxRate._api_retrieve(txr)
-                                 for txr in default_tax_rates]
         if subscription_items:
             for si in subscription_items:
                 Plan._api_retrieve(si['plan'])  # to return 404 if not existant
                 # To return 404 if not existant:
-                if si['tax_rates'] is not None:
+                if len(si['tax_rates']):
                     [TaxRate._api_retrieve(tr) for tr in si['tax_rates']]
+            # To return 404 if not existant:
+            if subscription_default_tax_rates is not None:
+                [TaxRate._api_retrieve(tr)
+                 for tr in subscription_default_tax_rates]
 
         pending_items = [ii for ii in InvoiceItem._api_list_all(
             None, customer=customer, limit=99)._list
-            if ii.invoice is None]
+                         if ii.invoice is None]
         if (not upcoming and not subscription and
                 not subscription_items and not pending_items):
             raise UserError(400, 'Bad request')
 
         simulation = subscription_items is not None or \
-            subscription_prorate is not None or \
-            subscription_tax_percent is not None or \
-            subscription_trial_end is not None
+                     subscription_prorate is not None or \
+                     subscription_tax_percent is not None or \
+                     subscription_default_tax_rates is not None or \
+                     subscription_trial_end is not None
 
         current_subscription = None
         li = [s for s in customer_obj.subscriptions._list
@@ -1007,27 +1364,31 @@ class Invoice(StripeObject):
         elif subscription is not None:
             raise UserError(404, 'No such subscription for customer')
 
+        if default_tax_rates is None:
+            if subscription_default_tax_rates is not None:
+                default_tax_rates = subscription_default_tax_rates
+            elif current_subscription is not None and \
+                    current_subscription.default_tax_rates is not None:
+                default_tax_rates = \
+                    [tr.id for tr in current_subscription.default_tax_rates]
+
         invoice_items = []
         items = subscription_items or \
-            (current_subscription and current_subscription.items._list) or []
+                (current_subscription and current_subscription.items._list) or []
         for si in items:
             if subscription_items is not None:
                 plan = Plan._api_retrieve(si['plan'])
-            else:
-                plan = si.plan
-            if subscription_items is not None:
+                quantity = si.get('quantity', 1)
                 tax_rates = si['tax_rates']
             else:
-                tax_rates = [tr.id for tr in (si.tax_rates or
-                                              default_tax_rates or [])]
+                plan = si.plan
+                quantity = si.quantity
+                tax_rates = [tr.id for tr in si.tax_rates]
             invoice_items.append(
-                InvoiceItem(subscription=subscription,
-                            plan=plan.id,
-                            amount=plan.amount,
-                            currency=plan.currency,
-                            description=plan.name,
-                            tax_rates=tax_rates,
-                            customer=customer))
+                SubscriptionItem(subscription=subscription,
+                                 plan=plan.id,
+                                 quantity=quantity,
+                                 tax_rates=tax_rates))
 
         if tax_percent is None:
             if subscription_tax_percent is not None:
@@ -1043,10 +1404,12 @@ class Invoice(StripeObject):
             raise UserError(404, 'No upcoming invoices for customer')
 
         elif not simulation and current_subscription:
-            return cls(customer=customer,
+            return cls(upcoming=upcoming,
+                       customer=customer,
                        subscription=current_subscription.id,
                        items=invoice_items,
                        tax_percent=tax_percent,
+                       default_tax_rates=default_tax_rates,
                        date=date,
                        description=description)
 
@@ -1059,15 +1422,18 @@ class Invoice(StripeObject):
                                              subscription=subscription,
                                              limit=99)
                 for previous_invoice in previous._list:
-                    previous_tax_rates = [tr.id for tr in (
-                        previous_invoice.lines._list[0].tax_rates or
-                        default_tax_rates or [])]
+                    old_plan = previous_invoice.lines._list[0].plan
+                    old_tax_rates = [
+                        tr.id
+                        for tr in previous_invoice.lines._list[0].tax_rates]
                     invoice_items.append(
                         InvoiceItem(amount=- previous_invoice.subtotal,
                                     currency=previous_invoice.currency,
                                     proration=True,
                                     description='Unused time',
-                                    tax_rates=previous_tax_rates,
+                                    subscription=subscription,
+                                    plan=old_plan.id,
+                                    tax_rates=old_tax_rates,
                                     customer=customer,
                                     period_start=previous_invoice.period_start,
                                     period_end=previous_invoice.period_end))
@@ -1075,14 +1441,15 @@ class Invoice(StripeObject):
             invoice = cls(customer=customer,
                           items=invoice_items,
                           tax_percent=tax_percent,
+                          default_tax_rates=default_tax_rates,
                           date=date,
                           description=description,
                           simulation=True)
 
             if subscription_proration_date is not None:
-                for ii in invoice.lines._list:
-                    ii.period['start'] = subscription_proration_date
-                    ii.period['end'] = subscription_proration_date
+                for il in invoice.lines._list:
+                    il.period['start'] = subscription_proration_date
+                    il.period['end'] = subscription_proration_date
 
             return invoice
 
@@ -1103,7 +1470,8 @@ class Invoice(StripeObject):
         return super()._api_delete(id)
 
     @classmethod
-    def _api_list_all(cls, url, customer=None, subscription=None, limit=None):
+    def _api_list_all(cls, url, customer=None, subscription=None, limit=None,
+                      starting_after=None):
         try:
             if customer is not None:
                 assert type(customer) is str and customer.startswith('cus_')
@@ -1113,7 +1481,8 @@ class Invoice(StripeObject):
         except AssertionError:
             raise UserError(400, 'Bad request')
 
-        li = super(Invoice, cls)._api_list_all(url, limit=limit)
+        li = super(Invoice, cls)._api_list_all(url, limit=limit,
+                                               starting_after=starting_after)
         if customer is not None:
             Customer._api_retrieve(customer)  # to return 404 if not existant
             li._list = [i for i in li._list if i.customer == customer]
@@ -1129,7 +1498,8 @@ class Invoice(StripeObject):
                               coupon=None, subscription_items=None,
                               subscription_prorate=None,
                               subscription_proration_date=None,
-                              subscription_tax_percent=None,
+                              subscription_tax_percent=None,  # deprecated
+                              subscription_default_tax_rates=None,
                               subscription_trial_end=None):
         invoice = cls._get_next_invoice(
             customer=customer, subscription=subscription,
@@ -1138,6 +1508,7 @@ class Invoice(StripeObject):
             subscription_prorate=subscription_prorate,
             subscription_proration_date=subscription_proration_date,
             subscription_tax_percent=subscription_tax_percent,
+            subscription_default_tax_rates=subscription_default_tax_rates,
             subscription_trial_end=subscription_trial_end)
 
         # Do not store this invoice
@@ -1193,11 +1564,24 @@ class Invoice(StripeObject):
 
         return obj
 
+    @classmethod
+    def _api_list_lines(cls, id, limit=None, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        obj = cls._api_retrieve(id)
+
+        lines = List('/v1/invoices/' + id + '/lines', limit=limit)
+        lines._list = obj.lines._list
+
+        return lines
+
 
 extra_apis.extend((
     ('GET', '/v1/invoices/upcoming', Invoice._api_upcoming_invoice),
     ('POST', '/v1/invoices/{id}/pay', Invoice._api_pay_invoice),
-    ('POST', '/v1/invoices/{id}/void', Invoice._api_void_invoice)))
+    ('POST', '/v1/invoices/{id}/void', Invoice._api_void_invoice),
+    ('GET', '/v1/invoices/{id}/lines', Invoice._api_list_lines)))
 
 
 class InvoiceItem(StripeObject):
@@ -1207,7 +1591,7 @@ class InvoiceItem(StripeObject):
     def __init__(self, invoice=None, subscription=None, plan=None, amount=None,
                  currency=None, customer=None, period_start=None,
                  period_end=None, proration=False, description=None,
-                 tax_rates=None, metadata=None, **kwargs):
+                 tax_rates=[], metadata=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
@@ -1236,9 +1620,8 @@ class InvoiceItem(StripeObject):
                 assert type(description) is str
             else:
                 description = 'Invoice item'
-            if tax_rates is not None:
-                assert type(tax_rates) is list
-                assert all(type(tr) is str for tr in tax_rates)
+            assert type(tax_rates) is list
+            assert all(type(tr) is str for tr in tax_rates)
         except AssertionError:
             raise UserError(400, 'Bad request')
 
@@ -1247,7 +1630,7 @@ class InvoiceItem(StripeObject):
             Invoice._api_retrieve(invoice)  # to return 404 if not existant
         if plan is not None:
             plan = Plan._api_retrieve(plan)  # to return 404 if not existant
-        if tax_rates is not None:
+        if len(tax_rates):
             # To return 404 if not existant:
             tax_rates = [TaxRate._api_retrieve(tr) for tr in tax_rates]
 
@@ -1257,6 +1640,7 @@ class InvoiceItem(StripeObject):
         self.invoice = invoice
         self.subscription = subscription
         self.plan = plan
+        self.quantity = 1
         self.amount = amount
         self.currency = currency
         self.customer = customer
@@ -1267,23 +1651,18 @@ class InvoiceItem(StripeObject):
         self.tax_rates = tax_rates
         self.metadata = metadata or {}
 
-    @property
-    def tax_amounts(self):
-        if self.tax_rates is not None:
-            return [{'amount': int(self.amount * tr.percentage / 100.0),
-                     'inclusive': tr.inclusive,
-                     'tax_rate': tr.id}
-                    for tr in self.tax_rates]
-
     @classmethod
-    def _api_list_all(cls, url, customer=None, limit=None):
+    def _api_list_all(cls, url, customer=None, limit=None,
+                      starting_after=None):
         try:
             if customer is not None:
                 assert type(customer) is str and customer.startswith('cus_')
         except AssertionError:
             raise UserError(400, 'Bad request')
 
-        li = super(InvoiceItem, cls)._api_list_all(url, limit=limit)
+        li = super(InvoiceItem,
+                   cls)._api_list_all(url, limit=limit,
+                                      starting_after=starting_after)
         li._list = [ii for ii in li._list if ii.invoice is None]
         if customer is not None:
             Customer._api_retrieve(customer)  # to return 404 if not existant
@@ -1292,14 +1671,75 @@ class InvoiceItem(StripeObject):
         return li
 
 
+class InvoiceLineItem(StripeObject):
+    object = 'line_item'
+    _id_prefix = 'il_'
+
+    def __init__(self, item):
+        try:
+            assert isinstance(item, (InvoiceItem, SubscriptionItem))
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        # All exceptions must be raised before this point.
+        super().__init__()
+
+        self.type = \
+            'invoiceitem' if isinstance(item, InvoiceItem) else 'subscription'
+
+        if self.type == 'subscription':
+            self.subscription_item = item.id
+            self.subscription = item._subscription
+            self.plan = item.plan
+            self.proration = False
+            self.currency = item.plan.currency
+            self.description = item.plan.name
+            self.amount = item._calculate_amount()
+            self.period = item._current_period()
+        elif self.type == 'invoiceitem':
+            self.invoice_item = item.id
+            self.subscription = item.subscription
+            self.plan = item.plan
+            self.proration = item.proration
+            self.currency = item.currency
+            self.description = item.description
+            self.amount = item.amount
+            self.period = item.period
+
+        # Legacy support, before InvoiceLineItem
+        self.invoice = item.invoice
+
+        self.tax_rates = item.tax_rates
+        self.metadata = item.metadata
+        self.quantity = item.quantity
+
+    @property
+    def tax_amounts(self):
+        return [tr._tax_amount(self.amount) for tr in self.tax_rates]
+
+    @classmethod
+    def _api_create(cls, **data):
+        raise UserError(405, 'Method Not Allowed')
+
+    @classmethod
+    def _api_update(cls, id, **data):
+        raise UserError(405, 'Method Not Allowed')
+
+    @classmethod
+    def _api_delete(cls, id):
+        raise UserError(405, 'Method Not Allowed')
+
+
 class List(StripeObject):
     object = 'list'
 
-    def __init__(self, url=None, limit=None):
+    def __init__(self, url=None, limit=None, starting_after=None):
         limit = try_convert_to_int(limit)
         limit = 10 if limit is None else limit
         try:
             assert type(limit) is int and limit > 0
+            if starting_after is not None:
+                assert type(starting_after) is str and len(starting_after) > 0
         except AssertionError:
             raise UserError(400, 'Bad request')
 
@@ -1309,11 +1749,16 @@ class List(StripeObject):
         self.url = url
 
         self._limit = limit
+        self._starting_after = starting_after
+        self._starting_pos = None
         self._list = []
 
     @property
     def data(self):
-        return [item._export() for item in self._list][:self._limit]
+        self._compute_starting_pos()
+        return [item._export() for item in self._list[
+                                           self._starting_pos:self._starting_pos + self._limit
+                                           ]]
 
     @property
     def total_count(self):
@@ -1321,7 +1766,21 @@ class List(StripeObject):
 
     @property
     def has_more(self):
-        return len(self._list) > self._limit
+        self._compute_starting_pos()
+        return len(self._list) > self._limit + self._starting_pos
+
+    def _compute_starting_pos(self):
+        if self._starting_pos is not None:
+            return
+
+        self._starting_pos = 0
+        if self._starting_after is None:
+            return
+
+        for i, item in enumerate(self._list):
+            if getattr(item, 'id', None) == self._starting_after:
+                self._starting_pos = i + 1
+                break
 
 
 class PaymentIntent(StripeObject):
@@ -1329,7 +1788,9 @@ class PaymentIntent(StripeObject):
     _id_prefix = 'pi_'
 
     def __init__(self, amount=None, currency=None, customer=None,
-                 payment_method=None, metadata=None, **kwargs):
+                 payment_method=None, metadata=None, capture_method=None,
+                 statement_descriptor_suffix=None, description=None,
+                 setup_future_usage=None, automatic_payment_methods=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
@@ -1338,6 +1799,9 @@ class PaymentIntent(StripeObject):
             # Invoices with amount == 0 don't create PaymentIntents:
             assert type(amount) is int and amount > 0
             assert type(currency) is str and currency
+            if capture_method is not None:
+                assert type(capture_method) is str
+                assert capture_method in ('automatic', 'manual')
             if customer is not None:
                 assert type(customer) is str and customer.startswith('cus_')
             if payment_method is not None:
@@ -1345,17 +1809,31 @@ class PaymentIntent(StripeObject):
                 assert (payment_method.startswith('pm_') or
                         payment_method.startswith('src_') or
                         payment_method.startswith('card_'))
-        except AssertionError:
+            if setup_future_usage is not None:
+                assert type(setup_future_usage) is str
+                assert (setup_future_usage == 'off_session' or setup_future_usage == 'on_session')
+            if automatic_payment_methods is not None:
+                assert type(automatic_payment_methods) is dict
+                if "enabled" in automatic_payment_methods:
+                    assert type(try_convert_to_bool(automatic_payment_methods['enabled'])) is bool
+        except AssertionError as e:
             raise UserError(400, 'Bad request')
 
         if customer:
             Customer._api_retrieve(customer)  # to return 404 if not existant
         if payment_method:
             # return 404 if not existant
-            self._retrieve_payment_method(payment_method)
+            PaymentMethod._api_retrieve(payment_method)
+        else:
+            # add our legacy fallback like stripe
+            if customer:
+                payment_method = Customer._api_retrieve(customer).default_source
 
         # All exceptions must be raised before this point.
         super().__init__()
+
+        if capture_method is None:
+            capture_method = 'automatic'
 
         self.amount = amount
         self.currency = currency
@@ -1366,21 +1844,23 @@ class PaymentIntent(StripeObject):
         self.metadata = metadata or {}
         self.invoice = None
         self.next_action = None
-
+        self.capture_method = capture_method
+        self.statement_descriptor_suffix = statement_descriptor_suffix
+        self.description = description
+        self.setup_future_usage = setup_future_usage
+        if automatic_payment_methods is not None:
+            self.automatic_payment_methods = {
+                'enabled': try_convert_to_bool(automatic_payment_methods['enabled'])
+            }
+        else:
+            self.automatic_payment_methods = {'enabled': False}
         self._canceled = False
         self._authentication_failed = False
+        self._confirmed = False
 
-    def _retrieve_payment_method(self, payment_method):
-        if payment_method.startswith('pm_'):
-            return PaymentMethod._api_retrieve(payment_method)
-        elif payment_method.startswith('src_'):
-            return Source._api_retrieve(payment_method)
-        elif payment_method.startswith('card_'):
-            return Card._api_retrieve(payment_method)
-
-    def _trigger_payment(self):
-        if self.status != 'requires_confirmation':
-            raise UserError(400, 'Bad request')
+    def _trigger_payment(self, amount_to_capture=None, capture=True):
+        if self.status != 'requires_confirmation' and self.status != 'requires_capture':
+            raise UserError(400, 'Bad request: ' + self.status)
 
         def on_success():
             if self.invoice:
@@ -1397,12 +1877,36 @@ class PaymentIntent(StripeObject):
                 invoice = Invoice._api_retrieve(self.invoice)
                 invoice._on_payment_failure_later()
 
-        charge = Charge(amount=self.amount,
-                        currency=self.currency,
-                        customer=self.customer,
-                        source=self.payment_method)
-        self.charges._list.append(charge)
-        charge._trigger_payment(on_success, on_failure_now, on_failure_later)
+        amount = self.amount
+        if amount_to_capture is not None:
+            amount = amount_to_capture
+
+        charge = None
+
+        if len(self.charges._list) > 0:
+            charge = self.charges._list[-1]
+
+        if charge is None:
+            charge = Charge._api_create(amount=amount,
+                                        currency=self.currency,
+                                        customer=self.customer,
+                                        source=self.payment_method,
+                                        capture=capture)
+            self.charges._list.append(charge)
+
+        if capture:
+            if self.status == 'requires_capture':
+                Charge._api_capture(charge.id, amount=amount_to_capture,
+                                    statement_descriptor_suffix=self.statement_descriptor_suffix)
+            else:
+                charge._trigger_payment(on_success, on_failure_now, on_failure_later)
+
+    @property
+    def amount_received(self):
+        if len(self.charges._list) > 0:
+            charge = self.charges._list[-1]
+            return charge.amount_captured
+        return 0
 
     @property
     def status(self):
@@ -1420,6 +1924,8 @@ class PaymentIntent(StripeObject):
         elif charge.status == 'failed':
             return 'requires_payment_method'
         elif charge.status == 'pending':
+            if charge.captured == False:
+                return 'requires_capture'
             return 'processing'
 
     @property
@@ -1440,6 +1946,26 @@ class PaymentIntent(StripeObject):
                 }
 
     @classmethod
+    def _api_create(cls, confirm=None, off_session=None, **data):
+        confirm = try_convert_to_bool(confirm)
+        off_session = try_convert_to_bool(off_session)
+        try:
+            if confirm is not None:
+                assert type(confirm) is bool
+            if off_session is not None:
+                assert type(off_session) is bool
+                assert confirm is True
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        obj = super()._api_create(**data)
+
+        if confirm:
+            cls._api_confirm(obj.id)
+
+        return obj
+
+    @classmethod
     def _api_confirm(cls, id, payment_method=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
@@ -1455,10 +1981,13 @@ class PaymentIntent(StripeObject):
         obj = cls._api_retrieve(id)
 
         if obj.status != 'requires_confirmation':
+            print('unable to confirm payment intent, obj had a status of {}'.format(obj.status))
             raise UserError(400, 'Bad request')
 
+        obj._confirmed = True
+
         obj._authentication_failed = False
-        payment_method = obj._retrieve_payment_method(obj.payment_method)
+        payment_method = PaymentMethod._api_retrieve(obj.payment_method)
         if payment_method._requires_authentication():
             obj.next_action = {
                 'type': 'use_stripe_sdk',
@@ -1466,7 +1995,7 @@ class PaymentIntent(StripeObject):
                                    'stripe_js': ''},
             }
         else:
-            obj._trigger_payment()
+            obj._trigger_payment(None, obj.capture_method == 'automatic')
 
         return obj
 
@@ -1487,6 +2016,34 @@ class PaymentIntent(StripeObject):
 
         obj._canceled = True
         obj.next_action = None
+        return obj
+
+    @classmethod
+    def _api_capture(cls, id, amount_to_capture=None, statement_descriptor_suffix=None, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        try:
+            assert type(id) is str and id.startswith('pi_')
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        obj = cls._api_retrieve(id)
+
+        if obj.status not in ('requires_capture'):
+            raise UserError(400, 'Bad request')
+
+        try:
+            if amount_to_capture is not None:
+                amount_to_capture = try_convert_to_int(amount_to_capture)
+                assert amount_to_capture <= obj.amount
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        if statement_descriptor_suffix is not None:
+            obj.statement_descriptor_suffix = statement_descriptor_suffix
+
+        obj._trigger_payment(amount_to_capture=amount_to_capture)
         return obj
 
     @classmethod
@@ -1526,6 +2083,7 @@ class PaymentIntent(StripeObject):
 extra_apis.extend((
     ('POST', '/v1/payment_intents/{id}/confirm', PaymentIntent._api_confirm),
     ('POST', '/v1/payment_intents/{id}/cancel', PaymentIntent._api_cancel),
+    ('POST', '/v1/payment_intents/{id}/capture', PaymentIntent._api_capture),
     ('POST', '/v1/payment_intents/{id}/_authenticate',
      PaymentIntent._api_authenticate)))
 
@@ -1535,12 +2093,12 @@ class PaymentMethod(StripeObject):
     _id_prefix = 'pm_'
 
     def __init__(self, type=None, billing_details=None, card=None,
-                 metadata=None, **kwargs):
+                 sepa_debit=None, metadata=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
         try:
-            assert type in ('card', )
+            assert type in ('card', 'sepa_debit')
             assert billing_details is None or _type(billing_details) is dict
             if type == 'card':
                 assert _type(card) is dict and card.keys() == {
@@ -1556,54 +2114,85 @@ class PaymentMethod(StripeObject):
                 if card['exp_year'] > 0 and card['exp_year'] < 100:
                     card['exp_year'] += 2000
                 assert len(card['cvc']) == 3
+            elif type == 'sepa_debit':
+                assert _type(sepa_debit) is dict
+                assert 'iban' in sepa_debit
+                assert _type(sepa_debit['iban']) is str
+                assert 14 <= len(sepa_debit['iban']) <= 34
         except AssertionError:
             raise UserError(400, 'Bad request')
 
-        if not (2019 <= card['exp_year'] < 2100):
-            raise UserError(400, 'Bad request',
-                            {'code': 'invalid_expiry_year'})
+        if type == 'card':
+            if not (2019 <= card['exp_year'] < 2100):
+                raise UserError(400, 'Bad request',
+                                {'code': 'invalid_expiry_year'})
 
         # All exceptions must be raised before this point.
         super().__init__()
 
         self.type = type
         self.billing_details = billing_details or {}
-        self._card_number = card['number']
-        self.card = {
-            'exp_month': card['exp_month'],
-            'exp_year': card['exp_year'],
-            'last4': self._card_number[-4:],
-            'brand': 'visa',
-            'country': 'FR',
-            'fingerprint': fingerprint(self._card_number),
-            'funding': 'credit',
-            'three_d_secure_usage': {'supported': True},
-        }
+
+        if self.type == 'card':
+            self._card_number = card['number']
+            self.card = {
+                'exp_month': card['exp_month'],
+                'exp_year': card['exp_year'],
+                'last4': self._card_number[-4:],
+                'brand': 'visa',
+                'country': 'FR',
+                'fingerprint': fingerprint(self._card_number),
+                'funding': 'credit',
+                'three_d_secure_usage': {'supported': True},
+            }
+        elif self.type == 'sepa_debit':
+            self._sepa_debit_iban = \
+                re.sub(r'\s', '', sepa_debit['iban']).upper()
+            self.sepa_debit = {
+                'country': self._sepa_debit_iban[:2],
+                'bank_code': self._sepa_debit_iban[4:12],
+                'last4': self._sepa_debit_iban[-4:],
+                'fingerprint': fingerprint(self._sepa_debit_iban),
+                'mandate_reference': 'NXDSYREGC9PSMKWY',
+                'mandate_url': 'https://fake/NXDSYREGC9PSMKWY',
+            }
+
         self.customer = None
         self.metadata = metadata or {}
 
     def _requires_authentication(self):
-        return self._card_number in ('4000002500003155',
-                                     '4000002760003184',
-                                     '4000008260003178',
-                                     '4000000000003220',
-                                     '4000000000003063',
-                                     '4000008400001629')
+        if self.type == 'card':
+            return self._card_number in ('4000002500003155',
+                                         '4000002760003184',
+                                         '4000008260003178',
+                                         '4000000000003220',
+                                         '4000000000003063',
+                                         '4000008400001629')
+        return False
 
     def _attaching_is_declined(self):
-        return self._card_number in ('4000000000000002',
-                                     '4000000000009995',
-                                     '4000000000009987',
-                                     '4000000000009979',
-                                     '4000000000000069',
-                                     '4000000000000127',
-                                     '4000000000000119',
-                                     '4242424242424241')
+        if self.type == 'card':
+            return self._card_number in ('4000000000000002',
+                                         '4000000000009995',
+                                         '4000000000009987',
+                                         '4000000000009979',
+                                         '4000000000000069',
+                                         '4000000000000127',
+                                         '4000000000000119')
+        return False
 
     def _charging_is_declined(self):
-        return self._card_number in ('4000000000000341',
-                                     '4000008260003178',
-                                     '4000008400001629')
+        if self.type == 'card':
+            return self._card_number in ('4000000000000002',
+                                         '4000000000000127',
+                                         '4000000000000341',
+                                         '4000000000009995',
+                                         '4000008260003178',
+                                         '4000008400001629',
+                                         '4100000000000019')
+        elif self.type == 'sepa_debit':
+            return self._sepa_debit_iban == 'DE62370400440532013001'
+        return False
 
     @classmethod
     def _api_attach(cls, id, customer=None, **kwargs):
@@ -1639,6 +2228,36 @@ class PaymentMethod(StripeObject):
         obj = cls._api_retrieve(id)
         obj.customer = None
         return obj
+
+    @classmethod
+    def _api_retrieve(cls, id):
+        # https://stripe.com/docs/payments/payment-methods#transitioning
+        # You can retrieve all saved compatible payment instruments through the
+        # Payment Methods API.
+        if id.startswith('card_'):
+            return Card._api_retrieve(id)
+        elif id.startswith('src_'):
+            return Source._api_retrieve(id)
+
+        return super()._api_retrieve(id)
+
+    @classmethod
+    def _api_list_all(cls, url, customer=None, type=None, limit=None,
+                      starting_after=None):
+        try:
+            assert _type(customer) is str and customer.startswith('cus_')
+            assert type in ('card',)
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        Customer._api_retrieve(customer)  # to return 404 if not existant
+
+        li = super(PaymentMethod,
+                   cls)._api_list_all(url, limit=limit,
+                                      starting_after=starting_after)
+        li._list = [pm for pm in li._list
+                    if pm.customer == customer and pm.type == type]
+        return li
 
 
 extra_apis.extend((
@@ -1733,19 +2352,144 @@ class Plan(StripeObject):
     def statement_descriptor(self):  # Support Stripe API <= 2018-02-05
         return Product._api_retrieve(self.product).statement_descriptor
 
-
-class Product(StripeObject):
-    object = 'product'
-    _id_prefix = 'prod_'
-
-    def __init__(self, name=None, type=None, active=True, caption=None,
-                 description=None, attributes=None, shippable=True, url=None,
-                 statement_descriptor=None, metadata=None, **kwargs):
+    @classmethod
+    def _api_list_all(cls, url, active=None, product=None, limit=None,
+                      starting_after=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
         active = try_convert_to_bool(active)
         try:
+            if active is not None:
+                assert type(active) is bool
+            if product is not None:
+                assert type(product) is str
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        li = super(Plan, cls)._api_list_all(
+            url, limit=limit, starting_after=starting_after
+        )
+
+        if active is not None:
+            li._list = [obj for obj in li._list if obj.active == active]
+        if product is not None:
+            li._list = [obj for obj in li._list if obj.product == product]
+
+        return li
+
+
+class Payout(StripeObject):
+    object = 'payout'
+    _id_prefix = 'po_'
+
+    def __init__(self, amount=None, currency=None, description=None,
+                 metadata=None, statement_descriptor=None, destination=None,
+                 method=None, source_type=None, status=None, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        amount = try_convert_to_int(amount)
+        try:
+            assert type(amount) is int and amount > 0
+            assert currency in ('eur',)
+            if description is not None:
+                assert type(description) is str
+            if metadata is not None:
+                assert type(metadata) is dict
+            if statement_descriptor is not None:
+                assert type(statement_descriptor) is str \
+                       and len(statement_descriptor) <= 22
+            if method is not None:
+                assert method in ('standard', 'instant')
+            if source_type is not None:
+                assert type(source_type) is str
+            if status is not None:
+                assert status in ('paid', 'pending', 'failed')
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        # All exceptions must be raised before this point.
+        super().__init__()
+
+        self.amount = amount
+        self.currency = currency
+        self.description = description or ''
+        self.destination = f'ba_{random_id(24)}'
+        self.metadata = metadata or {}
+        self.method = method or 'standard'
+        self.source_type = source_type or 'card'
+        self.statement_descriptor = statement_descriptor or ''
+
+        two_days = 60 * 60 * 24 * 2
+        self.arrival_date = int(time.time() + two_days)
+
+        # Payout scheduling is not implemented yet so all payouts are
+        # manually created
+        self.automatic = False
+        # Balance Transactions are no implemented yet so we fake one
+        self.balance_transaction = f'txn_{random_id(24)}'
+
+        self.failure_balance_transaction = None
+        self.failure_code = None
+        self.failure_message = None
+        self.original_payout = None
+        self.reversed_by = None
+        self.status = status or 'pending'
+        self.type = 'bank_account'
+
+        schedule_webhook(Event('payout.created', self))
+
+        if status == 'failed':
+            self.failure_balance_transaction = ''
+            self.failure_code = 'could_not_process'
+            self.failure_message = 'The bank could not process this payout.'
+
+        if status in ('paid', 'failed'):
+            schedule_webhook(Event(f'payout.{status}', self))
+
+    @classmethod
+    def _api_update(cls, id, **data):
+        obj = super()._api_update(id, **data)
+        schedule_webhook(Event('payout.updated', obj))
+        return obj
+
+    @classmethod
+    def _api_cancel(cls, id, **kwargs):
+        payout = Payout._api_retrieve(id)
+
+        # Only pending payouts can be canceled
+        if payout.status != 'pending':
+            raise UserError(400, 'Cannot cancel payout')
+
+        payout._update(status='canceled')
+
+        schedule_webhook(Event('payout.canceled', payout))
+
+        return payout
+
+    @classmethod
+    def _api_delete(cls, id):
+        raise UserError(405, 'Method Not Allowed')
+
+
+extra_apis.append(('POST', '/v1/payouts/{id}/cancel', Payout._api_cancel))
+
+
+class Product(StripeObject):
+    object = 'product'
+    _id_prefix = 'prod_'
+
+    def __init__(self, id=None, name=None, type='service', active=True,
+                 caption=None, description=None, attributes=None,
+                 shippable=True, url=None, statement_descriptor=None,
+                 metadata=None, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        active = try_convert_to_bool(active)
+        try:
+            assert id is None or _type(id) is str and id
             assert _type(name) is str and name
             assert type in ('good', 'service')
             assert _type(active) is bool
@@ -1765,7 +2509,7 @@ class Product(StripeObject):
             raise UserError(400, 'Bad request')
 
         # All exceptions must be raised before this point.
-        super().__init__()
+        super().__init__(id)
 
         self.name = name
         self.type = type
@@ -1779,6 +2523,28 @@ class Product(StripeObject):
         self.metadata = metadata or {}
 
         schedule_webhook(Event('product.created', self))
+
+    @classmethod
+    def _api_list_all(cls, url, active=None, limit=None, starting_after=None,
+                      **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        active = try_convert_to_bool(active)
+        try:
+            if active is not None:
+                assert type(active) is bool
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        li = super(Product, cls)._api_list_all(
+            url, limit=limit, starting_after=starting_after
+        )
+
+        if active is not None:
+            li._list = [obj for obj in li._list if obj.active == active]
+
+        return li
 
 
 class Refund(StripeObject):
@@ -1812,15 +2578,25 @@ class Refund(StripeObject):
         if self.amount is None:
             self.amount = charge_obj.amount
 
+        if self.status == 'succeeded':
+            txn = BalanceTransaction(amount=-self.amount,
+                                     currency=self.currency,
+                                     description='REFUND FOR CHARGE',
+                                     exchange_rate=1.0,
+                                     reporting_category='refund',
+                                     source=self.id, type='refund')
+            self.balance_transaction = txn.id
+
     @classmethod
-    def _api_list_all(cls, url, charge=None, limit=None):
+    def _api_list_all(cls, url, charge=None, limit=None, starting_after=None):
         try:
             if charge is not None:
                 assert type(charge) is str and charge.startswith('ch_')
         except AssertionError:
             raise UserError(400, 'Bad request')
 
-        li = super(Refund, cls)._api_list_all(url, limit=limit)
+        li = super(Refund, cls)._api_list_all(url, limit=limit,
+                                              starting_after=starting_after)
         if charge is not None:
             Charge._api_retrieve(charge)  # to return 404 if not existant
             li._list = [r for r in li._list if r.charge == charge]
@@ -1880,20 +2656,27 @@ class Source(StripeObject):
             }
 
     def _requires_authentication(self):
+        if self.type == 'sepa_debit':
+            return PaymentMethod._requires_authentication(self)
         return False
 
     def _attaching_is_declined(self):
+        if self.type == 'sepa_debit':
+            return PaymentMethod._attaching_is_declined(self)
         return False
 
     def _charging_is_declined(self):
-        return self._sepa_debit_iban == 'DE62370400440532013001'
+        if self.type == 'sepa_debit':
+            return PaymentMethod._charging_is_declined(self)
+        return False
 
 
 class SetupIntent(StripeObject):
     object = 'setup_intent'
     _id_prefix = 'seti_'
 
-    def __init__(self, customer=None, usage=None, metadata=None, **kwargs):
+    def __init__(self, customer=None, usage=None, payment_method_types=None,
+                 metadata=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
@@ -1903,6 +2686,11 @@ class SetupIntent(StripeObject):
             if usage is None:
                 usage = 'off_session'
             assert usage in ('off_session', 'on_session')
+            if payment_method_types is None:
+                payment_method_types = ['card']
+            assert type(payment_method_types) is list
+            assert all(t in ('card', 'sepa_debit', 'ideal')
+                       for t in payment_method_types)
         except AssertionError:
             raise UserError(400, 'Bad request')
 
@@ -1913,7 +2701,7 @@ class SetupIntent(StripeObject):
         self.usage = usage
         self.metadata = metadata or {}
         self.client_secret = self.id + '_secret_' + random_id(16)
-        self.payment_method_types = ['cards']
+        self.payment_method_types = payment_method_types
         self.payment_method = None
         self.status = 'requires_payment_method'
         self.next_action = None
@@ -2000,33 +2788,76 @@ class Subscription(StripeObject):
     _id_prefix = 'sub_'
 
     def __init__(self, customer=None, metadata=None, items=None,
+                 trial_end=None, default_tax_rates=None,
+                 trial_from_plan=False,
+                 backdate_start_date=None,
+                 plan=None, quantity=None,  # legacy support
                  tax_percent=None,  # deprecated
                  enable_incomplete_payments=True,  # legacy support
-                 payment_behavior='allow_incomplete', **kwargs):
+                 payment_behavior='allow_incomplete',
+                 trial_period_days=None, billing_cycle_anchor=None,
+                 proration_behavior=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
+        # Legacy support (stripe-php still uses these parameters instead of
+        # providing `items: [...]`):
+        if items is None and plan is not None:
+            items = [{'plan': plan, 'quantity': quantity}]
+
+        trial_end = try_convert_to_int(trial_end)
+        trial_from_plan = try_convert_to_bool(trial_from_plan)
         tax_percent = try_convert_to_float(tax_percent)
         enable_incomplete_payments = try_convert_to_bool(
             enable_incomplete_payments)
+        trial_period_days = try_convert_to_int(trial_period_days)
+        backdate_start_date = try_convert_to_int(backdate_start_date)
+        billing_cycle_anchor = try_convert_to_int(billing_cycle_anchor)
+
         try:
             assert type(customer) is str and customer.startswith('cus_')
+            if trial_end is not None:
+                if trial_end == 'now':
+                    trial_end = int(time.time())
+                assert type(trial_end) is int
+                assert trial_end > 1500000000
+                assert not trial_from_plan
+            if trial_from_plan is not None:
+                assert type(trial_from_plan) is bool
             if tax_percent is not None:
+                assert default_tax_rates is None
                 assert type(tax_percent) is float
                 assert tax_percent >= 0 and tax_percent <= 100
+            if default_tax_rates is not None:
+                assert tax_percent is None
+                assert type(default_tax_rates) is list
+                assert all(type(txr) is str and txr.startswith('txr_')
+                           for txr in default_tax_rates)
+            if trial_period_days is not None:
+                assert type(trial_period_days) is int
+            if backdate_start_date is not None:
+                assert type(backdate_start_date) is int
+                assert backdate_start_date > 1500000000
+            if billing_cycle_anchor is not None:
+                assert type(billing_cycle_anchor) is int
+                assert billing_cycle_anchor > int(time.time())
+            if proration_behavior is not None:
+                assert proration_behavior in ['create_prorations', 'none']
             assert type(items) is list
             for item in items:
-                assert type(item.get('plan', None)) is str
-                if item.get('quantity', None) is not None:
+                assert type(item.get('plan')) is str
+                if item.get('quantity') is not None:
                     item['quantity'] = try_convert_to_int(item['quantity'])
                     assert type(item['quantity']) is int
                     assert item['quantity'] > 0
                 else:
                     item['quantity'] = 1
-                item['tax_rates'] = item.get('tax_rates', None)
-                if item['tax_rates'] is not None:
-                    assert type(item['tax_rates']) is list
-                    assert all(type(tr) is str for tr in item['tax_rates'])
+                item['tax_rates'] = item.get('tax_rates', [])
+                assert type(item['tax_rates']) is list
+                assert all(type(tr) is str for tr in item['tax_rates'])
+                item['metadata'] = item.get('metadata')
+                if item['metadata'] is not None:
+                    assert type(item['metadata']) is dict
             assert type(enable_incomplete_payments) is bool
             assert payment_behavior in ('allow_incomplete',
                                         'error_if_incomplete')
@@ -2040,8 +2871,12 @@ class Subscription(StripeObject):
         for item in items:
             Plan._api_retrieve(item['plan'])  # to return 404 if not existant
             # To return 404 if not existant:
-            if item['tax_rates'] is not None:
+            if len(item['tax_rates']):
                 [TaxRate._api_retrieve(tr) for tr in item['tax_rates']]
+        # To return 404 if not existant:
+        if default_tax_rates is not None:
+            default_tax_rates = [TaxRate._api_retrieve(tr)
+                                 for tr in default_tax_rates]
 
         # All exceptions must be raised before this point.
         super().__init__()
@@ -2049,22 +2884,39 @@ class Subscription(StripeObject):
         self.customer = customer
         self.metadata = metadata or {}
         self.tax_percent = tax_percent
+        self.default_tax_rates = default_tax_rates
         self.application_fee_percent = None
         self.cancel_at_period_end = False
+        self.cancel_at = None
         self.canceled_at = None
         self.discount = None
         self.ended_at = None
         self.quantity = items[0]['quantity']
         self.status = 'incomplete'
-        self.trial_end = None
+        self.trial_end = trial_end
         self.trial_start = None
+        self.trial_period_days = trial_period_days
+        self.trial_from_plan = trial_from_plan
         self.latest_invoice = None
+        self.start_date = backdate_start_date or int(time.time())
+        self.billing_cycle_anchor = billing_cycle_anchor
         self._enable_incomplete_payments = (
-            enable_incomplete_payments and
-            payment_behavior != 'error_if_incomplete')
+                enable_incomplete_payments and
+                payment_behavior != 'error_if_incomplete')
 
-        self._set_up_subscription_and_invoice(items[0])
-        self.start = self.current_period_start
+        self.items = List('/v1/subscription_items?subscription=' + self.id)
+        self.items._list.append(
+            SubscriptionItem(
+                subscription=self.id,
+                plan=items[0]['plan'],
+                quantity=items[0]['quantity'],
+                metadata=items[0]['metadata'],
+                tax_rates=items[0]['tax_rates']))
+
+        create_an_invoice = \
+            self.trial_end is None and self.trial_period_days is None
+        if create_an_invoice:
+            self._create_invoice()
 
         schedule_webhook(Event('customer.subscription.created', self))
 
@@ -2072,85 +2924,48 @@ class Subscription(StripeObject):
     def plan(self):
         return self.items._list[0].plan
 
-    def _set_up_subscription_and_invoice(self, item, create_an_invoice=True):
-        plan = Plan._api_retrieve(item['plan'])
+    @property
+    def current_period_start(self):
+        return self.items._list[0]._current_period()['start']
 
-        current_period_start = datetime.now()
-        current_period_end = current_period_start
-        if plan.interval == 'day':
-            current_period_end += timedelta(days=1)
-        elif plan.interval == 'week':
-            current_period_end += timedelta(days=7)
-        elif plan.interval == 'month':
-            current_period_end += relativedelta(months=1)
-        elif plan.interval == 'year':
-            current_period_end += relativedelta(years=1)
-        self.current_period_start = int(current_period_start.timestamp())
-        self.current_period_end = int(current_period_end.timestamp())
+    @property
+    def current_period_end(self):
+        return self.items._list[0]._current_period()['end']
 
-        self.items = List('/v1/subscription_items?subscription=' + self.id)
-        self.items._list.append(
-            SubscriptionItem(
-                subscription=self.id,
-                plan=item['plan'],
-                quantity=item['quantity'],
-                tax_rates=item['tax_rates']))
+    def _create_invoice(self):
+        pending_items = [ii for ii in InvoiceItem._api_list_all(
+            None, customer=self.customer, limit=99)._list
+                         if ii.invoice is None]
 
-        invoice_items = []
+        for si in self.items._list:
+            pending_items.append(si)
 
-        # Get previous invoice for this subscription and customer, and
-        # deduce what is already paid:
-        # TODO: Better not to use limit, but take date into account
-        previous = Invoice._api_list_all(None, customer=self.customer,
-                                         subscription=self.id, limit=99)
-        for previous_invoice in previous._list:
-            previous_tax_rates = [tr.id for tr in (
-                previous_invoice.lines._list[0].tax_rates or [])]
-            invoice_items.append(
-                InvoiceItem(amount=- previous_invoice.subtotal,
-                            currency=previous_invoice.currency,
-                            proration=True,
-                            description='Unused time',
-                            tax_rates=previous_tax_rates,
-                            customer=self.customer))
+        # Create associated invoice
+        invoice = Invoice(
+            customer=self.customer,
+            subscription=self.id,
+            items=pending_items,
+            tax_percent=self.tax_percent,
+            default_tax_rates=[tr.id
+                               for tr in (self.default_tax_rates or [])],
+            date=self.current_period_start)
+        invoice._finalize()
+        if invoice.status != 'paid':  # 0 € invoices are already 'paid'
+            Invoice._api_pay_invoice(invoice.id)
 
-        if create_an_invoice:
-            for si in self.items._list:
-                invoice_items.append(
-                    InvoiceItem(subscription=self.id, plan=si.plan.id,
-                                amount=si._calculate_amount(),
-                                currency=si.plan.currency,
-                                description=si.plan.name,
-                                tax_rates=[tr.id
-                                           for tr in (si.tax_rates or [])],
-                                customer=self.customer,
-                                period_start=self.current_period_start,
-                                period_end=self.current_period_end))
-
-            # Create associated invoice
-            invoice = Invoice(
-                customer=self.customer,
-                subscription=self.id,
-                items=invoice_items,
-                tax_percent=self.tax_percent,
-                date=self.current_period_start)
-            self.latest_invoice = invoice.id
-            invoice._finalize()
-            if invoice.status != 'paid':  # 0 € invoices are already 'paid'
-                Invoice._api_pay_invoice(invoice.id)
-
-            if invoice.status == 'paid':
+        if invoice.status == 'paid':
+            self.status = 'active'
+        elif invoice.charge:
+            if invoice.charge.status == 'failed':
+                if self.status != 'incomplete':
+                    self._on_recurring_payment_failure(invoice)
+            # If source is SEPA, subscription starts `active` (even with
+            # `enable_incomplete_payments`), then is canceled later if the
+            # payment fails:
+            if (invoice.charge.status == 'pending' and
+                    PaymentMethod._api_retrieve(
+                        invoice.charge.payment_method).type == 'sepa_debit'):
                 self.status = 'active'
-            elif invoice.charge:
-                if invoice.charge.status == 'failed':
-                    if self.status != 'incomplete':
-                        self._on_recurring_payment_failure(invoice)
-                # If source is SEPA, subscription starts `active` (even with
-                # `enable_incomplete_payments`), then is canceled later if the
-                # payment fails:
-                if (invoice.charge.status == 'pending' and
-                        invoice.charge.payment_method.startswith('src_')):
-                    self.status = 'active'
 
     def _on_initial_payment_success(self, invoice):
         self.status = 'active'
@@ -2173,67 +2988,159 @@ class Subscription(StripeObject):
     def _on_recurring_payment_failure(self, invoice):
         # If source is SEPA, any payment failure at creation or upgrade cancels
         # the subscription:
-        if invoice.charge and invoice.charge.payment_method.startswith('src_'):
+        if (invoice.charge and PaymentMethod._api_retrieve(
+                invoice.charge.payment_method).type == 'sepa_debit'):
             return Subscription._api_delete(self.id)
 
         self.status = 'past_due'
 
-    def _update(self, metadata=None, items=None, tax_percent=None,
-                proration_date=None,
+    def _update(self, metadata=None, items=None, trial_end=None,
+                default_tax_rates=None, tax_percent=None,
+                plan=None, quantity=None,  # legacy support
+                prorate=None, proration_date=None, cancel_at_period_end=None,
+                cancel_at=None,
                 # Currently unimplemented, only False works as expected:
                 enable_incomplete_payments=False):
+
+        # Legacy support (stripe-php still uses these parameters instead of
+        # providing `items: [...]`):
+        if items is None and plan is not None:
+            items = [{'plan': plan, 'quantity': quantity}]
+
+        trial_end = try_convert_to_int(trial_end)
         tax_percent = try_convert_to_float(tax_percent)
+        prorate = try_convert_to_bool(prorate)
         proration_date = try_convert_to_int(proration_date)
+        cancel_at_period_end = try_convert_to_bool(cancel_at_period_end)
+        cancel_at = try_convert_to_int(cancel_at)
+
         try:
+            if trial_end is not None:
+                if trial_end == 'now':
+                    trial_end = int(time.time())
+                assert type(trial_end) is int
+                assert trial_end > 1500000000
             if tax_percent is not None:
+                assert default_tax_rates is None
                 assert type(tax_percent) is float
                 assert tax_percent >= 0 and tax_percent <= 100
+            if default_tax_rates is not None:
+                assert tax_percent is None
+                assert type(default_tax_rates) is list
+                assert all(type(txr) is str and txr.startswith('txr_')
+                           for txr in default_tax_rates)
+            if prorate is not None:
+                assert type(prorate) is bool
             if proration_date is not None:
                 assert type(proration_date) is int
                 assert proration_date > 1500000000
+            if cancel_at_period_end is not None:
+                assert type(cancel_at_period_end) is bool
+            if cancel_at is not None:
+                assert type(cancel_at) is int
+                assert cancel_at > 1500000000
             if items is not None:
                 assert type(items) is list
                 for item in items:
-                    id = item.get('id', None)
-                    plan = item.get('plan', None)
-                    assert id is not None or plan is not None
+                    id = item.get('id')
                     if id is not None:
                         assert type(id) is str and id.startswith('si_')
-                    if item.get('quantity', None) is not None:
+                    if item.get('quantity') is not None:
                         item['quantity'] = try_convert_to_int(item['quantity'])
                         assert type(item['quantity']) is int
                         assert item['quantity'] > 0
                     else:
                         item['quantity'] = 1
-                    item['tax_rates'] = item.get('tax_rates', None)
-                    if item['tax_rates'] is not None:
-                        assert type(item['tax_rates']) is list
-                        assert all(type(tr) is str for tr in item['tax_rates'])
+                    item['tax_rates'] = item.get('tax_rates', [])
+                    assert type(item['tax_rates']) is list
+                    assert all(type(tr) is str for tr in item['tax_rates'])
+                    item['metadata'] = item.get('metadata')
+                    if item['metadata'] is not None:
+                        assert type(item['metadata']) is dict
         except AssertionError:
             raise UserError(400, 'Bad request')
 
+        old_plan = self.plan
+        if items is not None:
+            if len(items) != 1:
+                raise UserError(500, 'Not implemented')
+
+            # If no plan specified in update request, we stay on the current
+            # one
+            if not items[0].get('plan'):
+                items[0]['plan'] = self.plan.id
+
+            # To return 404 if not existant:
+            Plan._api_retrieve(items[0]['plan'])
+
+            # To return 404 if not existant:
+            if len(items[0]['tax_rates']):
+                [TaxRate._api_retrieve(tr) for tr in items[0]['tax_rates']]
+
+            self.quantity = items[0]['quantity']
+
+            if (self.items._list[0].plan.id != items[0]['plan'] or
+                    self.items._list[0].quantity != items[0]['quantity']):
+                self.items = List('/v1/subscription_items?subscription=' +
+                                  self.id)
+                item = SubscriptionItem(subscription=self.id,
+                                        plan=items[0]['plan'],
+                                        quantity=items[0]['quantity'],
+                                        metadata=items[0]['metadata'],
+                                        tax_rates=items[0]['tax_rates'])
+                self.items._list.append(item)
+
+                # Create unused time pending item.
+                # Get previous invoice for this subscription and customer, and
+                # deduce what is already paid:
+                # TODO: Better not to use limit, but take date into account
+                previous = Invoice._api_list_all(None, customer=self.customer,
+                                                 subscription=self.id,
+                                                 limit=99)
+                for previous_invoice in previous._list:
+                    previous_tax_rates = [tr.id for tr in (
+                        previous_invoice.lines._list[0].tax_rates)]
+                    InvoiceItem(amount=- previous_invoice.subtotal,
+                                currency=previous_invoice.currency,
+                                proration=True,
+                                description='Unused time',
+                                subscription=self.id,
+                                plan=old_plan.id,
+                                tax_rates=previous_tax_rates,
+                                customer=self.customer)
+
+            elif self.items._list[0].tax_rates != items[0]['tax_rates']:
+                self.items = List('/v1/subscription_items?subscription=' +
+                                  self.id)
+                item = SubscriptionItem(subscription=self.id,
+                                        plan=items[0]['plan'],
+                                        quantity=items[0]['quantity'],
+                                        tax_rates=items[0]['tax_rates'])
+                self.items._list.append(item)
+
         if tax_percent is not None:
             self.tax_percent = tax_percent
+        if default_tax_rates is not None:
+            self.default_tax_rates = [TaxRate._api_retrieve(tr)
+                                      for tr in default_tax_rates]
 
-        if items is None or len(items) != 1 or not items[0]['plan']:
-            raise UserError(500, 'Not implemented')
+        if trial_end is not None:
+            self.trial_end = trial_end
 
-        # To return 404 if not existant:
-        new_plan = Plan._api_retrieve(items[0]['plan'])
-        # To return 404 if not existant:
-        if items[0]['tax_rates'] is not None:
-            [TaxRate._api_retrieve(tr) for tr in items[0]['tax_rates']]
+        if cancel_at_period_end is not None:
+            self.cancel_at_period_end = cancel_at_period_end
 
-        self.quantity = items[0]['quantity']
+        if cancel_at is not None:
+            self.cancel_at = cancel_at
 
         # If the subscription is updated to a more expensive plan, an invoice
         # is not automatically generated. To achieve that, an invoice has to
         # be manually created using the POST /invoices route.
         create_an_invoice = self.plan.billing_scheme == 'per_unit' and (
-            self.plan.interval != new_plan.interval or
-            self.plan.interval_count != new_plan.interval_count)
-        self._set_up_subscription_and_invoice(
-            items[0], create_an_invoice=create_an_invoice)
+                self.plan.interval != old_plan.interval or
+                self.plan.interval_count != old_plan.interval_count)
+        if create_an_invoice:
+            self._create_invoice()
 
     @classmethod
     def _api_delete(cls, id):
@@ -2244,7 +3151,8 @@ class Subscription(StripeObject):
         return obj
 
     @classmethod
-    def _api_list_all(cls, url, customer=None, status=None, limit=None):
+    def _api_list_all(cls, url, customer=None, status=None, limit=None,
+                      starting_after=None):
         try:
             if customer is not None:
                 assert type(customer) is str and customer.startswith('cus_')
@@ -2255,7 +3163,9 @@ class Subscription(StripeObject):
         except AssertionError:
             raise UserError(400, 'Bad request')
 
-        li = super(Subscription, cls)._api_list_all(url, limit=limit)
+        li = super(Subscription,
+                   cls)._api_list_all(url, limit=limit,
+                                      starting_after=starting_after)
         if status is None:
             li._list = [sub for sub in li._list if sub.status not in
                         ('canceled', 'incomplete_expired')]
@@ -2272,25 +3182,25 @@ class SubscriptionItem(StripeObject):
     _id_prefix = 'si_'
 
     def __init__(self, subscription=None, plan=None, quantity=1,
-                 tax_rates=None, metadata=None, **kwargs):
+                 tax_rates=[], metadata=None, **kwargs):
         if kwargs:
             raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
 
         quantity = try_convert_to_int(quantity)
         try:
-            assert type(subscription) is str
-            assert subscription.startswith('sub_')
+            if subscription is not None:
+                assert type(subscription) is str
+                assert subscription.startswith('sub_')
             assert type(plan) is str
             assert type(quantity) is int and quantity > 0
-            if tax_rates is not None:
-                assert type(tax_rates) is list
-                assert all(type(tr) is str for tr in tax_rates)
+            assert type(tax_rates) is list
+            assert all(type(tr) is str for tr in tax_rates)
         except AssertionError:
             raise UserError(400, 'Bad request')
 
         plan = Plan._api_retrieve(plan)  # to return 404 if not existant
         # To return 404 if not existant:
-        if tax_rates is not None:
+        if len(tax_rates):
             tax_rates = [TaxRate._api_retrieve(tr) for tr in tax_rates]
 
         # All exceptions must be raised before this point.
@@ -2303,6 +3213,25 @@ class SubscriptionItem(StripeObject):
 
         self._subscription = subscription
 
+    def _current_period(self):
+        if self._subscription:
+            obj = Subscription._api_retrieve(self._subscription).start_date
+            start_date = obj
+        else:
+            start_date = int(time.time())
+
+        end_date = datetime.fromtimestamp(start_date)
+        if self.plan.interval == 'day':
+            end_date += timedelta(days=1)
+        elif self.plan.interval == 'week':
+            end_date += timedelta(days=7)
+        elif self.plan.interval == 'month':
+            end_date += relativedelta(months=1)
+        elif self.plan.interval == 'year':
+            end_date += relativedelta(years=1)
+
+        return dict(start=start_date, end=int(end_date.timestamp()))
+
     def _calculate_amount(self):
         if self.plan.billing_scheme == 'per_unit':
             return self.plan.amount * self.quantity
@@ -2310,8 +3239,8 @@ class SubscriptionItem(StripeObject):
         if self.plan.tiers_mode == 'volume':
             index = next(
                 (i for i, t in enumerate(self.plan.tiers)
-                    if t['up_to'] == 'inf'
-                    or int(t['from']) <= self.quantity <= int(t['up_to'])))
+                 if t['up_to'] == 'inf'
+                 or self.quantity <= int(t['up_to'])))
             return self._calculate_amount_in_tier(
                 self.quantity, index)
 
@@ -2319,17 +3248,21 @@ class SubscriptionItem(StripeObject):
             quantity = self.quantity
             amount = 0
 
+            tier_from = -1
             for i, t in enumerate(self.plan.tiers):
-                if quantity <= 0 or int(t['from']) > quantity:
+                tier_from += 1
+                if quantity <= 0 or tier_from > quantity:
                     break
 
                 amount += self._calculate_amount_in_tier(
-                    quantity - int(t['from']), i)
+                    quantity - tier_from, i)
 
                 if t['up_to'] == 'inf':
                     quantity = 0
                 else:
-                    quantity -= int(t['up_to'])
+                    up_to = int(t['up_to'])
+                    quantity -= up_to
+                    tier_from = up_to
 
             return amount
 
@@ -2416,10 +3349,82 @@ class TaxRate(StripeObject):
         self.jurisdiction = jurisdiction
         self.metadata = metadata or {}
 
+    def _tax_amount(self, amount):
+        return {'amount': int(amount * self.percentage / 100.0),
+                'inclusive': self.inclusive,
+                'tax_rate': self.id}
+
 
 class Token(StripeObject):
     object = 'token'
     _id_prefix = 'tok_'
+
+    _test_token_map = {
+        'tok_visa': {'number': '4242424242424242'},
+        'tok_visa_debit': {'number': '4000056655665556'},
+        'tok_mastercard': {'number': '5555555555554444'},
+        'tok_chargeCustomerFail': {'number': '4000000000000341'},
+        'tok_chargeDeclinedFraudulent': {'number': '4100000000000019'},
+
+        'tok_chargeDeclinedInsufficientFunds': {'number': '4000000000009995', 'attach_error': {
+            "code": "card_declined",
+            "decline_code": "insufficient_funds",
+            "doc_url": "https://stripe.com/docs/error-codes/card-declined",
+            "message": "Your card has insufficient funds.",
+            "param": "",
+            "type": "card_error"
+        }},
+
+        'tok_chargeDeclinedIncorrectCvc': {'number': '4000000000000127', 'attach_error': {
+            "code": "incorrect_cvc",
+            "doc_url": "https://stripe.com/docs/error-codes/incorrect-cvc",
+            "message": "Your card's security code is incorrect.",
+            "param": "cvc",
+            "type": "card_error"
+        }},
+        'tok_chargeDeclined': {'number': '4000000000000002', 'attach_error': {
+            "code": "card_declined",
+            "decline_code": "generic_decline",
+            "doc_url": "https://stripe.com/docs/error-codes/card-declined",
+            "message": "Your card was declined.",
+            "param": "",
+            "type": "card_error"
+        }},
+        'tok_visa_chargeDeclinedLostCard': {'number': '4000000000009987', 'attach_error': {
+            "code": "card_declined",
+            "decline_code": "lost_card",
+            "doc_url": "https://stripe.com/docs/error-codes/card-declined",
+            "message": "Your card was declined.",
+            "param": "",
+            "type": "card_error"
+        }},
+        'tok_visa_chargeDeclinedStolenCard': {'number': '4000000000009979', 'attach_error': {
+            "code": "card_declined",
+            "decline_code": "stolen_card",
+            "doc_url": "https://stripe.com/docs/error-codes/card-declined",
+            "message": "Your card was declined.",
+            "param": "",
+            "type": "card_error"
+        }},
+        'tok_chargeDeclinedExpiredCard': {'number': '4000000000000069', 'attach_error': {
+            "code": "expired_card",
+            "doc_url": "https://stripe.com/docs/error-codes/expired-card",
+            "message": "Your card has expired.",
+            "param": "exp_month",
+            "type": "card_error"
+        }},
+        'tok_chargeDeclinedProcessingError': {'number': '4000000000000119', 'attach_error': {
+            "code": "processing_error",
+            "doc_url": "https://stripe.com/docs/error-codes/processing-error",
+            "message": "An error occurred while processing your card. Try again in a little bit.",
+            "param": "",
+            "type": "card_error"
+        }},
+
+        # custom cards
+        'tok_applePayVisa': {'number': '4242424242424242', 'tokenization_method': 'apple_pay'},
+        'tok_androidPayVisa': {'number': '4242424242424242', 'tokenization_method': 'android_pay'},
+    }
 
     def __init__(self, card=None, customer=None, **kwargs):
         if kwargs:
@@ -2443,3 +3448,51 @@ class Token(StripeObject):
 
         self.type = 'card'
         self.card = card_obj
+
+    @classmethod
+    def _api_retrieve(cls, id):
+        if id in Token._test_token_map.keys():
+            token_dict = {
+                'exp_month': date.today().month,
+                'exp_year': date.today().year + 1,
+                'cvc': '333'
+            }
+
+            token_dict.update(Token._test_token_map[id])
+            return Token(token_dict)
+
+        return super()._api_retrieve(id)
+
+
+class VerificationSession(StripeObject):
+    object = 'identity.verification_session'
+    _id_prefix = 'vs_'
+
+    def __init__(self, type=None, return_url=None, metadata=None, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        try:
+            assert type in ['document', 'id_number']
+        except AssertionError:
+            raise UserError(400, 'Bad request')
+
+        # All exceptions must be raised before this point.
+        super().__init__()
+
+        self.return_url = return_url or None
+        self.status = 'requires_input'
+        self.type = type
+        self.metadata = metadata or {}
+        self.url = 'https://fake/' + self.id
+
+    @classmethod
+    def _api_cancel_session(cls, id, **kwargs):
+        if kwargs:
+            raise UserError(400, 'Unexpected ' + ', '.join(kwargs.keys()))
+
+        return super()._api_update(id, status='canceled')
+
+
+extra_apis.append((
+    ('POST', '/v1/identity/verification_sessions/{id}/cancel', VerificationSession._api_cancel_session)))
